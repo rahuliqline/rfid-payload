@@ -5,12 +5,15 @@
   "main": "compress-payload.js",
   "scripts": {
     "start": "node compress-payload.js",
-    "max": "node compress-payload.js --scenario=max",
+    "start:compress": "node compress-payload.js --compress",
+    "start:decompress": "node compress-payload.js --decompress",
+    "max": "node compress-payload.js --scenario=max --out=exports/payload-max.bin",
     "typical": "node compress-payload.js --scenario=typical",
     "write": "node compress-payload.js --scenario=max --out=payload.bin",
     "sample": "node generate-sample-payload.js",
     "sample:typical": "node generate-sample-payload.js --scenario=typical",
-    "sample:mixed": "node generate-sample-payload.js --scenario=typical --panels=mixed"
+    "sample:mixed": "node generate-sample-payload.js --scenario=typical --panels=mixed",
+    "decompress": "node decompress-payload.js"
   },
   "keywords": ["rfid", "lims", "deflate", "bcd", "binary-encoding"],
   "license": "MIT",
