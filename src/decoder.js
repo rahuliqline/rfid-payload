@@ -8,16 +8,16 @@
 
 const {
   CONSTRAINTS,
+  SALUTATION,
   GENDER,
-  SAMPLE_TEMPERATURE,
   REGISTRATION_METHOD,
   REGISTRATION_TYPE,
   REPORT_STATUS,
   PAYLOAD_FORMAT,
 } = require('./constraints');
 
+const SALUTATION_REV = invert(SALUTATION);
 const GENDER_REV = invert(GENDER);
-const SAMPLE_TEMPERATURE_REV = invert(SAMPLE_TEMPERATURE);
 const REGISTRATION_METHOD_REV = invert(REGISTRATION_METHOD);
 const REGISTRATION_TYPE_REV = invert(REGISTRATION_TYPE);
 const REPORT_STATUS_REV = invert(REPORT_STATUS);
@@ -49,19 +49,6 @@ function bitmaskDecode(buf, maxBits) {
   return out;
 }
 
-function unpackEnumByte(byte) {
-  const g = (byte >> 6) & 0x3;
-  const t = (byte >> 2) & 0xf;
-  const m = (byte >> 1) & 0x1;
-  const r = byte & 0x1;
-  return {
-    gender: GENDER_REV[g] ?? 'Unknown',
-    sampleTemperature: SAMPLE_TEMPERATURE_REV[t] ?? `Unknown(${t})`,
-    registrationMethod: REGISTRATION_METHOD_REV[m] ?? `Unknown(${m})`,
-    registrationType: REGISTRATION_TYPE_REV[r] ?? `Unknown(${r})`,
-  };
-}
-
 function xorChecksum(buf) {
   let chk = 0;
   for (const x of buf) chk ^= x;
@@ -78,23 +65,23 @@ function isoFromEpochSeconds(sec) {
 }
 
 function decodeHeader(buf) {
-  if (buf.length < 22) throw new Error(`header too short: ${buf.length} B`);
+  if (buf.length < 23) throw new Error(`header too short: ${buf.length} B`);
   const magic = buf.readUInt16LE(0);
   if (magic !== PAYLOAD_FORMAT.MAGIC) {
     throw new Error(`bad magic 0x${magic.toString(16)} (expected 0x${PAYLOAD_FORMAT.MAGIC.toString(16)})`);
   }
-  const expectedChk = xorChecksum(buf.subarray(0, 21));
-  if (expectedChk !== buf[21]) {
-    throw new Error(`header checksum mismatch: got ${buf[21]}, expected ${expectedChk}`);
+  const expectedChk = xorChecksum(buf.subarray(0, 22));
+  if (expectedChk !== buf[22]) {
+    throw new Error(`header checksum mismatch: got ${buf[22]}, expected ${expectedChk}`);
   }
   const direction = buf.readUInt8(2);
   const recordCount = buf.readUInt8(3);
   const labId = buf.readUInt16LE(4);
-  const tenantId = buf.readUInt16LE(6);
-  const templateId = buf.readUInt16LE(8);
-  const reportStatusCode = buf.readUInt8(10);
-  const dictionaryVersions = Array.from(buf.subarray(11, 17));
-  const trayTimestamp = buf.readUInt32LE(17);
+  const tenantId = Number(bcdDecode(buf.subarray(6, 9))); // 3 B BCD
+  const templateId = buf.readUInt16LE(9);
+  const reportStatusCode = buf.readUInt8(11);
+  const dictionaryVersions = Array.from(buf.subarray(12, 18));
+  const trayTimestamp = buf.readUInt32LE(18);
   return {
     magic,
     direction: direction === PAYLOAD_FORMAT.DIRECTION_FORWARD ? 'forward'
@@ -122,28 +109,25 @@ function decodeRecord(buf, startOffset) {
   const nameLen = buf.readUInt8(o); o += 1;
   const name = buf.subarray(o, o + nameLen).toString('ascii'); o += nameLen;
 
+  const salutationCode = buf.readUInt8(o); o += 1;
+  const genderCode = buf.readUInt8(o); o += 1;
+
   const phone = bcdDecode(buf.subarray(o, o + 5)); o += 5;
   const sampleId = bcdDecode(buf.subarray(o, o + 4)); o += 4;
   const patientId = bcdDecode(buf.subarray(o, o + 4)); o += 4;
   const visitId = bcdDecode(buf.subarray(o, o + 4)); o += 4;
-
-  const uhidLen = buf.readUInt8(o); o += 1;
-  const uhid = bcdDecode(buf.subarray(o, o + uhidLen)); o += uhidLen;
-
-  const abhaId = bcdDecode(buf.subarray(o, o + 7)); o += 7;
-
-  const abhaNumberLen = buf.readUInt8(o); o += 1;
-  const abhaNumber = buf.subarray(o, o + abhaNumberLen).toString('ascii'); o += abhaNumberLen;
-
-  const crNoLen = buf.readUInt8(o); o += 1;
-  const crNo = bcdDecode(buf.subarray(o, o + crNoLen)); o += crNoLen;
+  const uhid = bcdDecode(buf.subarray(o, o + 10)); o += 10;
 
   const dobDays = buf.readUInt16LE(o); o += 2;
-  const enumByte = buf.readUInt8(o); o += 1;
+
+  const registrationMethodCode = buf.readUInt8(o); o += 1;
+  const registrationTypeCode = buf.readUInt8(o); o += 1;
+
+  const doctor = bcdDecode(buf.subarray(o, o + 5)); o += 5;
+
   const collectedOnSec = buf.readUInt32LE(o); o += 4;
   const processedAt = buf.readUInt16LE(o); o += 2;
   const collectedAt = buf.readUInt16LE(o); o += 2;
-  o += 2; // encoder's `fixed` buffer is allocated 13 B but only writes 11 — skip the 2 padding bytes
 
   const tests = bitmaskDecode(buf.subarray(o, o + 2), CONSTRAINTS.MAX_TESTS); o += 2;
   const parameters = bitmaskDecode(buf.subarray(o, o + 16), CONSTRAINTS.MAX_PARAMETERS); o += 16;
@@ -160,16 +144,17 @@ function decodeRecord(buf, startOffset) {
   return {
     record: {
       name,
+      salutation: SALUTATION_REV[salutationCode] ?? `Unknown(${salutationCode})`,
+      gender: GENDER_REV[genderCode] ?? 'Unknown',
       phone,
       sampleId,
       patientId,
       visitId,
       uhid,
-      abhaId,
-      abhaNumber,
-      crNo,
       dob: isoDateFromDays(dobDays),
-      ...unpackEnumByte(enumByte),
+      registrationMethod: REGISTRATION_METHOD_REV[registrationMethodCode] ?? `Unknown(${registrationMethodCode})`,
+      registrationType: REGISTRATION_TYPE_REV[registrationTypeCode] ?? `Unknown(${registrationTypeCode})`,
+      doctor,
       collectedOn: isoFromEpochSeconds(collectedOnSec),
       processedAt,
       collectedAt,
@@ -181,9 +166,9 @@ function decodeRecord(buf, startOffset) {
 }
 
 function decodePayload(buf) {
-  const meta = decodeHeader(buf.subarray(0, 22));
+  const meta = decodeHeader(buf.subarray(0, 23));
   const records = [];
-  let offset = 22;
+  let offset = 23;
   for (let i = 0; i < meta.recordCount; i++) {
     const { record, nextOffset } = decodeRecord(buf, offset);
     records.push(record);
@@ -198,7 +183,6 @@ function decodePayload(buf) {
 module.exports = {
   bcdDecode,
   bitmaskDecode,
-  unpackEnumByte,
   decodeHeader,
   decodeRecord,
   decodePayload,

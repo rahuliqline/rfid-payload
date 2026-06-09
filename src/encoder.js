@@ -5,28 +5,29 @@
  *
  * Layout
  * ------
- * Header (22 bytes, written once per tray):
- *   magic(2) direction(1) recordCount(1) labId(2) tenantId(2) templateId(2)
+ * Header (23 bytes, written once per tray):
+ *   magic(2) direction(1) recordCount(1) labId(2) tenantId(3 BCD) templateId(2)
  *   reportStatus(1) dictVersions(6) trayTimestamp(4) headerChecksum(1)
  *
  * Per-sample record (variable length, x48):
  *   recordLength(1)
- *   nameLen(1) name(ascii)
+ *   nameLen(1) name(ascii, <=30)
+ *   salutation(1) gender(1)                       // one byte per enum
  *   phone(5 BCD)
  *   sampleId(4 BCD) patientId(4 BCD) visitId(4 BCD)
- *   uhidLen(1) uhid(BCD)
- *   abhaId(7 BCD)
- *   abhaNumberLen(1) abhaNumber(ascii)
- *   crNoLen(1) crNo(BCD)
- *   dob(2)  enumByte(1)  collectedOn(4)  processedAt(2)  collectedAt(2)
- *   testBitmask(2)  parameterBitmask(16)
+ *   uhid(10 BCD, fixed)
+ *   dob(2)
+ *   registrationMethod(1) registrationType(1)     // one byte per enum
+ *   doctor(5 BCD, fixed)
+ *   collectedOn(4) processedAt(2) collectedAt(2)
+ *   testBitmask(2) parameterBitmask(16)
  *   recordChecksum(1)
  */
 
 const {
   CONSTRAINTS,
+  SALUTATION,
   GENDER,
-  SAMPLE_TEMPERATURE,
   REGISTRATION_METHOD,
   REGISTRATION_TYPE,
   DICTIONARY_VERSIONS,
@@ -46,6 +47,19 @@ function bcdEncode(digits) {
   return out;
 }
 
+/** Pack digits into a fixed `byteLen`-byte BCD field, right-padding spare nibbles with 0xF. */
+function bcdEncodeFixed(digits, byteLen) {
+  const d = String(digits).slice(0, byteLen * 2);
+  const padded = (d + 'F'.repeat(byteLen * 2)).slice(0, byteLen * 2);
+  const out = Buffer.alloc(byteLen);
+  for (let i = 0; i < padded.length; i += 2) {
+    const hi = padded[i] === 'F' ? 0xf : Number(padded[i]);
+    const lo = padded[i + 1] === 'F' ? 0xf : Number(padded[i + 1]);
+    out[i / 2] = (hi << 4) | lo;
+  }
+  return out;
+}
+
 /** Build a little-endian bit-field buffer of `byteLen` bytes from an array of set bit indices. */
 function bitmask(setBits, byteLen) {
   const buf = Buffer.alloc(byteLen);
@@ -55,15 +69,6 @@ function bitmask(setBits, byteLen) {
     if (byteIndex < byteLen) buf[byteIndex] |= 1 << bitIndex;
   }
   return buf;
-}
-
-/** Pack the four small enums into one byte. */
-function packEnumByte({ gender, sampleTemperature, registrationMethod, registrationType }) {
-  const g = GENDER[gender] ?? GENDER.Unknown; // 2 bits
-  const t = SAMPLE_TEMPERATURE[sampleTemperature] ?? 0; // 4 bits
-  const m = REGISTRATION_METHOD[registrationMethod] ?? 0; // 1 bit
-  const r = REGISTRATION_TYPE[registrationType] ?? 0; // 1 bit
-  return ((g & 0x3) << 6) | ((t & 0xf) << 2) | ((m & 0x1) << 1) | (r & 0x1);
 }
 
 /** XOR checksum across a buffer. */
@@ -91,30 +96,31 @@ function encodeRecord(rec) {
   const name = Buffer.from(rec.name.slice(0, CONSTRAINTS.NAME_MAX_CHARS), 'ascii');
   parts.push(Buffer.from([name.length]), name);
 
+  // one byte per enum
+  parts.push(Buffer.from([SALUTATION[rec.salutation] ?? SALUTATION.Unknown]));
+  parts.push(Buffer.from([GENDER[rec.gender] ?? GENDER.Unknown]));
+
   parts.push(bcdEncode(rec.phone)); // 5
   parts.push(bcdEncode(rec.sampleId)); // 4
   parts.push(bcdEncode(rec.patientId)); // 4
   parts.push(bcdEncode(rec.visitId)); // 4
+  parts.push(bcdEncodeFixed(rec.uhid, 10)); // 10 (<=20 digits)
 
-  const uhid = bcdEncode(rec.uhid);
-  parts.push(Buffer.from([uhid.length]), uhid);
+  const dob = Buffer.alloc(2);
+  dob.writeUInt16LE(daysSince1900(rec.dob), 0);
+  parts.push(dob);
 
-  parts.push(bcdEncode(rec.abhaId)); // 7
+  parts.push(Buffer.from([REGISTRATION_METHOD[rec.registrationMethod] ?? 0]));
+  parts.push(Buffer.from([REGISTRATION_TYPE[rec.registrationType] ?? 0]));
 
-  const abhaNumber = Buffer.from(rec.abhaNumber.slice(0, CONSTRAINTS.ABHA_NUMBER_MAX_CHARS), 'ascii');
-  parts.push(Buffer.from([abhaNumber.length]), abhaNumber);
+  parts.push(bcdEncodeFixed(rec.doctor, 5)); // 5 (10-digit lookup id)
 
-  const crNo = bcdEncode(rec.crNo);
-  parts.push(Buffer.from([crNo.length]), crNo);
-
-  const fixed = Buffer.alloc(2 + 1 + 4 + 2 + 2 + 2);
+  const when = Buffer.alloc(4 + 2 + 2);
   let o = 0;
-  fixed.writeUInt16LE(daysSince1900(rec.dob), o); o += 2;
-  fixed.writeUInt8(packEnumByte(rec), o); o += 1;
-  fixed.writeUInt32LE(epochSeconds(rec.collectedOn), o); o += 4;
-  fixed.writeUInt16LE(rec.processedAt, o); o += 2;
-  fixed.writeUInt16LE(rec.collectedAt, o); o += 2;
-  parts.push(fixed);
+  when.writeUInt32LE(epochSeconds(rec.collectedOn), o); o += 4;
+  when.writeUInt16LE(rec.processedAt, o); o += 2;
+  when.writeUInt16LE(rec.collectedAt, o); o += 2;
+  parts.push(when);
 
   parts.push(bitmask(rec.tests, 2)); // 12-bit test bitmask -> 2 bytes
   parts.push(bitmask(rec.parameters, 16)); // 127-bit parameter bitmask -> 16 bytes
@@ -126,18 +132,18 @@ function encodeRecord(rec) {
 }
 
 function encodeHeader(meta) {
-  const h = Buffer.alloc(22);
+  const h = Buffer.alloc(23);
   let o = 0;
   h.writeUInt16LE(PAYLOAD_FORMAT.MAGIC, o); o += 2;
   h.writeUInt8(PAYLOAD_FORMAT.DIRECTION_FORWARD, o); o += 1;
   h.writeUInt8(meta.recordCount, o); o += 1;
   h.writeUInt16LE(meta.labId, o); o += 2;
-  h.writeUInt16LE(meta.tenantId, o); o += 2;
+  bcdEncodeFixed(meta.tenantId, 3).copy(h, o); o += 3; // 5-digit tenant id -> 3 B BCD
   h.writeUInt16LE(meta.templateId, o); o += 2;
   h.writeUInt8(meta.reportStatus, o); o += 1;
   for (const v of DICTIONARY_VERSIONS) { h.writeUInt8(v, o); o += 1; } // 6 bytes
   h.writeUInt32LE(meta.trayTimestamp, o); o += 4;
-  h.writeUInt8(xorChecksum(h.subarray(0, 21)), 21);
+  h.writeUInt8(xorChecksum(h.subarray(0, 22)), 22);
   return h;
 }
 
@@ -150,8 +156,8 @@ function encodePayload(records, meta) {
 
 module.exports = {
   bcdEncode,
+  bcdEncodeFixed,
   bitmask,
-  packEnumByte,
   xorChecksum,
   daysSince1900,
   epochSeconds,

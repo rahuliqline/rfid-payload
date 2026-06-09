@@ -4,8 +4,8 @@
  * Generates sample tray data for the forward flow.
  *
  *  - "max":     every variable field filled to its constraint maximum
- *               (Name 30 chars, UHID 20 digits, AbhaNumber 20 chars, CrNo 20 digits,
- *                all 12 tests + all 127 parameters set). This is the worst-case payload size.
+ *               (Name 30 chars, UHID 20 digits, all 12 tests + all 127 parameters set).
+ *               This is the worst-case payload size.
  *  - "typical": realistic field lengths seen in normal operation.
  *
  * The "panels" option controls whether all 48 samples share the same test/parameter
@@ -16,6 +16,10 @@ const { CONSTRAINTS, LOOKUPS, REPORT_STATUS } = require('./constraints');
 
 const FIRST = ['Aarav', 'Vivaan', 'Aditya', 'Arjun', 'Priya', 'Ananya', 'Rahul', 'Sunita', 'Ravi', 'Neha'];
 const LAST = ['Sharma', 'Verma', 'Gupta', 'Singh', 'Patel', 'Reddy', 'Nair', 'Iyer', 'Mehta', 'Rao'];
+const SALUTATIONS = ['Mr', 'Mrs', 'Ms', 'Dr', 'Master', 'Miss'];
+// Up to MAX_DOCTORS_PER_LAB distinct doctor lookup ids (10-digit -> 5 B BCD)
+const DOCTORS = ['9000000001', '9000000002', '9000000003', '9000000004', '9000000005']
+  .slice(0, CONSTRAINTS.MAX_DOCTORS_PER_LAB);
 
 let seed = 42;
 function rand() {
@@ -34,12 +38,7 @@ function makeRecord(index, { scenario, uniformPanel, sharedTests, sharedParams }
     ? padTo(`${pick(FIRST)}${pick(LAST)}${pick(FIRST)}`, CONSTRAINTS.NAME_MAX_CHARS, 'x')
     : `${pick(FIRST)} ${pick(LAST)}`;
 
-  const abhaNumber = max
-    ? padTo(`${pick(FIRST).toLowerCase()}.${pick(LAST).toLowerCase()}`, CONSTRAINTS.ABHA_NUMBER_MAX_CHARS, 'x')
-    : `${pick(FIRST).toLowerCase()}_${digits(3)}@sbx`;
-
   const uhid = max ? digits(CONSTRAINTS.UHID_MAX_DIGITS) : digits(15);
-  const crNo = max ? digits(CONSTRAINTS.CRNO_MAX_DIGITS) : digits(10);
 
   // Test / parameter selection
   let tests, parameters;
@@ -56,19 +55,17 @@ function makeRecord(index, { scenario, uniformPanel, sharedTests, sharedParams }
 
   return {
     name,
+    salutation: pick(SALUTATIONS),
+    gender: pick(['Male', 'Female', 'Other']),
     phone: digits(CONSTRAINTS.PHONE_DIGITS),
     sampleId: digits(CONSTRAINTS.SAMPLE_ID_DIGITS),
     patientId: digits(CONSTRAINTS.PATIENT_ID_DIGITS),
     visitId: digits(CONSTRAINTS.VISIT_ID_DIGITS),
     uhid,
-    abhaId: digits(CONSTRAINTS.ABHA_ID_DIGITS),
-    abhaNumber,
-    crNo,
     dob: `19${50 + Math.floor(rand() * 49)}-${pad2(1 + Math.floor(rand() * 12))}-${pad2(1 + Math.floor(rand() * 28))}`,
-    gender: pick(['Male', 'Female', 'Other']),
-    sampleTemperature: 'Maintained',
     registrationMethod: pick(['LIMS', 'HIMS']),
     registrationType: pick(['Normal', 'STAT']),
+    doctor: pick(DOCTORS),
     collectedOn: `2026-03-07T${pad2(8 + Math.floor(rand() * 8))}:${pad2(Math.floor(rand() * 60))}:00Z`,
     processedAt: LOOKUPS.LAB_ID, // same lab across the tray
     collectedAt: LOOKUPS.LAB_ID,
