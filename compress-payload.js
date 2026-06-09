@@ -169,8 +169,15 @@ function runCompress() {
     },
   }, null, 2));
 
+  // ----- persist the on-chip RFID payload (compressed + encrypted blob) on every run -----
+  const compressDir = path.join(__dirname, 'exports', 'compress');
+  fs.mkdirSync(compressDir, { recursive: true });
+  const chipPath = path.join(compressDir, `${stem}.bin`);
+  fs.writeFileSync(chipPath, encryptedBlob);
+
   console.log(`Input JSON saved   -> ${rel(inputPath)} (${fs.statSync(inputPath).size} B)`);
   console.log(`Output JSON saved  -> ${rel(outputPath)} (${fs.statSync(outputPath).size} B)`);
+  console.log(`Chip image saved   -> ${rel(chipPath)} (${encryptedBlob.length} B)  [RFID payload: compressed + AES-256-GCM]`);
 
   // ----- per-field raw size breakdown of one record -----
   console.log('');
