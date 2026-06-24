@@ -35,6 +35,7 @@ const { encodePayload, encodeRecord } = require('./src/encoder');
 const { decodePayload } = require('./src/decoder');
 const { makeTray } = require('./src/sample-data');
 const { CHIP_LIMIT_BYTES } = require('./src/constraints');
+const { fragmentPayload, reconstructPayload, methodCode, methodName } = require('./src/fragment');
 
 // ----- parse args -----
 const args = Object.fromEntries(
@@ -45,6 +46,45 @@ const args = Object.fromEntries(
 );
 const scenario = args.scenario === 'typical' ? 'typical' : 'max';
 const uniformPanel = args.panels !== 'mixed';
+
+// ----- MCU chunk alignment: --align=32|64 (default 64), optional --frame=<bytes> -----
+const alignment = args.align === '32' || args.align === 32 ? 32 : 64;
+const frameSize = args.frame ? Number(args.frame) : undefined; // undefined -> module default
+
+// ----- Provisioned AES key (shared secret, deterministic on both sides) -----
+// In a real deployment the source lab and the destination reader are provisioned
+// with the SAME key out-of-band. The key is resolved identically on compress and
+// decompress, so the same data is recovered without ever transmitting the key:
+//
+//   1. --key=<base64>            an explicit 32-byte raw key
+//   2. --passphrase=<text>       (or RFID_AES_PASSPHRASE) -> scrypt -> 32-byte key
+//   3. built-in demo passphrase  so the demo round-trips out of the box
+//
+// scrypt + a fixed app salt makes the passphrase -> key mapping deterministic,
+// so both labs derive the identical key from the same passphrase.
+const KEY_KDF_SALT = Buffer.from('rfid-payload/aes-256-gcm/v1'); // fixed provisioning salt
+const DEMO_PASSPHRASE = 'rfid-demo-shared-key'; // stand-in for a provisioned secret
+
+function provisionKey() {
+  const b64 = args.key || process.env.RFID_AES_KEY;
+  if (b64) {
+    const k = Buffer.from(String(b64), 'base64');
+    if (k.length !== 32) {
+      console.error(`AES key must be 32 bytes (base64); got ${k.length} bytes.`);
+      process.exit(1);
+    }
+    return { key: k, source: 'raw key (--key / RFID_AES_KEY)' };
+  }
+  const pass = args.passphrase || process.env.RFID_AES_PASSPHRASE;
+  if (pass) {
+    return { key: crypto.scryptSync(String(pass), KEY_KDF_SALT, 32), source: 'passphrase (scrypt)' };
+  }
+  return { key: crypto.scryptSync(DEMO_PASSPHRASE, KEY_KDF_SALT, 32), source: 'built-in demo passphrase' };
+}
+
+// Short, non-secret fingerprint of a key so both halves can be eyeballed as equal
+// without ever printing the key itself.
+const keyFingerprint = (key) => crypto.createHash('sha256').update(key).digest('hex').slice(0, 12);
 
 // ----- mode: default runs both halves; --compress / --decompress isolate one -----
 const onlyCompress = Boolean(args.compress) && !args.decompress;
@@ -59,6 +99,7 @@ const outputsDir = path.join(__dirname, 'exports', 'outputs');
 const inputPath = path.join(inputsDir, `input-${stem}.json`);
 const outputPath = path.join(outputsDir, `output-${stem}.json`);
 const decodedPath = path.join(outputsDir, `decoded-${stem}.json`);
+const chunksDir = path.join(__dirname, 'exports', 'chunks', stem);
 
 const rel = (p) => path.relative(process.cwd(), p);
 const fits = (n) => (n <= CHIP_LIMIT_BYTES ? 'FITS' : `${n - CHIP_LIMIT_BYTES} B OVER`);
@@ -103,7 +144,7 @@ function runCompress() {
   const decompressedBytes = decompressByMethod(bestName, bestBuf).length;
 
   // AES-256-GCM: compress THEN encrypt. Overhead = 12-byte IV + 16-byte tag = 28 bytes.
-  const key = crypto.randomBytes(32);
+  const { key, source: keySource } = provisionKey(); // shared provisioned key (deterministic)
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const ciphertext = Buffer.concat([cipher.update(bestBuf), cipher.final()]);
@@ -156,11 +197,13 @@ function runCompress() {
     })),
     best: { method: bestName, bytes: bestBuf.length },
     decompressed: { bytes: decompressedBytes, matchesRaw: decompressedBytes === raw.length },
-    // Key/iv/tag are persisted here so the encrypted blob can actually be decrypted
-    // by the --decompress half (and any later run).
+    // The key is a PROVISIONED shared secret — deliberately NOT persisted. Only the
+    // provisioning source + a non-secret fingerprint are recorded; --decompress
+    // re-derives the same key from --key/--passphrase (or the demo default).
     encryption: {
       algorithm: 'aes-256-gcm',
-      keyBase64: key.toString('base64'),
+      keySource,
+      keyFingerprint: keyFingerprint(key),
       ivBase64: iv.toString('base64'),
       tagBase64: tag.toString('base64'),
       blobBytes: encryptedBlob.length,
@@ -178,6 +221,35 @@ function runCompress() {
   console.log(`Input JSON saved   -> ${rel(inputPath)} (${fs.statSync(inputPath).size} B)`);
   console.log(`Output JSON saved  -> ${rel(outputPath)} (${fs.statSync(outputPath).size} B)`);
   console.log(`Chip image saved   -> ${rel(chipPath)} (${encryptedBlob.length} B)  [RFID payload: compressed + AES-256-GCM]`);
+
+  // ----- fragment the on-chip blob into MCU-aligned chunks, then verify reconstruction -----
+  const frag = fragmentPayload(encryptedBlob, { alignment, frameSize, method: methodCode(bestName) });
+  const reassembled = reconstructPayload(frag.frames);
+  const fragOk = reassembled.blob.equals(encryptedBlob) && methodName(reassembled.method) === bestName.split(' ')[0];
+
+  // write each chunk + a concatenated stream the host can replay to the MCU
+  fs.rmSync(chunksDir, { recursive: true, force: true });
+  fs.mkdirSync(chunksDir, { recursive: true });
+  frag.frames.forEach((frame, i) => {
+    const name = `chunk-${String(i).padStart(3, '0')}.bin`;
+    fs.writeFileSync(path.join(chunksDir, name), frame);
+  });
+  const streamPath = path.join(chunksDir, 'stream.bin');
+  fs.writeFileSync(streamPath, Buffer.concat(frag.frames));
+
+  console.log('');
+  console.log(`Fragmentation (MCU-aligned chunks):`);
+  console.log(`  alignment        : ${frag.alignment} B`);
+  console.log(`  frame size       : ${frag.frameSize} B (${frag.payloadCapacity} B payload + 16 B header)`);
+  console.log(`  blob -> chunks   : ${frag.totalLen} B -> ${frag.chunkCount} chunks`);
+  console.log(`  method (header)  : ${methodName(frag.method)} (code ${frag.method})`);
+  console.log(`  reconstruction   : ${fragOk ? 'OK (reassembled == blob)' : 'FAILED'}`);
+  console.log(`  chunks saved     -> ${rel(chunksDir)}/chunk-NNN.bin`);
+  console.log(`  stream saved     -> ${rel(streamPath)} (${frag.chunkCount * frag.frameSize} B)`);
+  console.log('');
+  console.log(`AES key (provisioned shared secret — not stored, not transmitted):`);
+  console.log(`  source         : ${keySource}`);
+  console.log(`  fingerprint    : ${keyFingerprint(key)}  (decompress must match)`);
 
   // ----- per-field raw size breakdown of one record -----
   console.log('');
@@ -211,35 +283,55 @@ function runCompress() {
 }
 
 function runDecompress() {
-  if (!fs.existsSync(outputPath)) {
+  if (!fs.existsSync(chunksDir)) {
     const hint = `--compress${scenario === 'typical' ? ' --scenario=typical' : ''}${!uniformPanel ? ' --panels=mixed' : ''}`;
     console.error('');
-    console.error(`Decompress: no compressed artifact at ${rel(outputPath)}.`);
+    console.error(`Decompress: no chunk directory at ${rel(chunksDir)}.`);
     console.error(`Run the compress half first, e.g.  node compress-payload.js ${hint}`);
     process.exitCode = 1;
     return;
   }
 
-  const saved = JSON.parse(fs.readFileSync(outputPath, 'utf8'));
-  const bestName = saved.best.method;
-  const enc = saved.encryption;
-  const key = Buffer.from(enc.keyBase64, 'base64');
-  const blob = Buffer.from(enc.blobBase64, 'base64');
+  // The decode side reads ONLY the chunk files + the provisioned shared key.
+  // The compression method travels inside the chunk headers; nothing else
+  // (no output JSON) is consulted to rebuild/decrypt/decompress the payload.
+  const { key, source: keySource } = provisionKey();
+
+  // ----- reconstruct the encrypted blob from the chunk frames ONLY -----
+  const chunkFiles = fs
+    .readdirSync(chunksDir)
+    .filter((f) => /^chunk-\d+\.bin$/.test(f))
+    .sort();
+  if (chunkFiles.length === 0) {
+    console.error(`Decompress: no chunk-NNN.bin files in ${rel(chunksDir)}.`);
+    process.exitCode = 1;
+    return;
+  }
+  const frames = chunkFiles.map((f) => fs.readFileSync(path.join(chunksDir, f)));
+  const { blob, method } = reconstructPayload(frames); // throws on missing / CRC / length errors
+  const bestName = methodName(method); // method carried in the chunk header
 
   // ----- decrypt -> decompress (IV = first 12 B, tag = next 16 B of the blob) -----
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, blob.subarray(0, 12));
-  decipher.setAuthTag(blob.subarray(12, 28));
-  const decrypted = Buffer.concat([decipher.update(blob.subarray(28)), decipher.final()]);
-  const restored = decompressByMethod(bestName, decrypted);
-
-  // round-trip vs the raw payload the compress half saved
-  const originalRaw = Buffer.from(saved.raw.base64, 'base64');
-  const roundTripOk = restored.equals(originalRaw);
+  // A wrong provisioned key fails the GCM auth-tag check (decipher.final throws).
+  let restored;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, blob.subarray(0, 12));
+    decipher.setAuthTag(blob.subarray(12, 28));
+    const decrypted = Buffer.concat([decipher.update(blob.subarray(28)), decipher.final()]);
+    restored = decompressByMethod(bestName, decrypted);
+  } catch (e) {
+    console.error('');
+    console.error(`Decompress: decryption failed (${e.message}).`);
+    console.error(`The provisioned key does not match the one used to encrypt these chunks.`);
+    console.error(`Key in use: ${keySource} (fingerprint ${keyFingerprint(key)}).`);
+    console.error(`Supply the matching --key=<base64> or --passphrase=<text>.`);
+    process.exitCode = 1;
+    return;
+  }
 
   // ----- decode + persist decoded JSON (same shape as the input file) -----
   const rt = decodePayload(restored);
-  fs.mkdirSync(outputsDir, { recursive: true });
-  fs.writeFileSync(decodedPath, JSON.stringify({
+  const decoded = {
     scenario,
     uniformPanel,
     meta: {
@@ -250,17 +342,42 @@ function runDecompress() {
       trayTimestamp: rt.meta.trayTimestamp,
     },
     records: rt.records,
-  }, null, 2));
+  };
+  fs.mkdirSync(outputsDir, { recursive: true });
+  fs.writeFileSync(decodedPath, JSON.stringify(decoded, null, 2));
+
+  // ----- end-to-end check: decoded output (via chunks) === original input -----
+  let inputMatch = null; // null = input file not present to compare against
+  if (fs.existsSync(inputPath)) {
+    const input = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+    // compare the same canonical shape the decoded file uses
+    const inputCanon = {
+      scenario: input.scenario,
+      uniformPanel: input.uniformPanel,
+      meta: {
+        labId: input.meta.labId,
+        tenantId: input.meta.tenantId,
+        templateId: input.meta.templateId,
+        reportStatus: input.meta.reportStatus,
+        trayTimestamp: input.meta.trayTimestamp,
+      },
+      records: input.records,
+    };
+    inputMatch = JSON.stringify(inputCanon) === JSON.stringify(decoded);
+  }
 
   console.log('');
-  console.log('RFID Forward Payload — Decrypt & Decompress');
+  console.log('RFID Forward Payload — Reconstruct, Decrypt & Decompress');
   console.log('='.repeat(64));
-  console.log(`Source         : ${rel(outputPath)}`);
-  console.log(`Method         : ${bestName}`);
-  console.log(`Encrypted blob : ${blob.length} B`);
+  console.log(`Chunks         : ${rel(chunksDir)} (${frames.length} frames)`);
+  console.log(`Key            : ${keySource} (fingerprint ${keyFingerprint(key)})`);
+  console.log(`Method (header): ${bestName} (code ${method})`);
+  console.log(`Encrypted blob : ${blob.length} B (reassembled from chunks)`);
   console.log(`Raw (restored) : ${restored.length} B`);
   console.log(`Records        : ${rt.records.length}`);
-  console.log(`Round-trip     : ${roundTripOk ? 'OK (restored == original raw)' : 'FAILED'}`);
+  console.log(`Input == Output: ${inputMatch === null ? 'n/a (no input file)' : inputMatch ? 'PASS (decoded == input, via chunks)' : 'FAIL'}`);
   console.log(`Decoded JSON saved -> ${rel(decodedPath)} (${fs.statSync(decodedPath).size} B)`);
   console.log('');
+
+  if (inputMatch === false) process.exitCode = 1;
 }

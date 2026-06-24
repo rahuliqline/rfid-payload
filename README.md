@@ -8,6 +8,7 @@ compresses it to fit a **3.5 KB (3,584-byte)** RFID chip.
 - Compact binary encoding (BCD, one-byte enums, test/parameter bitmasks, lookup IDs)
 - DEFLATE / GZIP / Brotli compression (Node built-in `zlib`, no external dependencies)
 - AES-256-GCM encryption applied **after** compression, with a round-trip verification
+- Fragmentation into fixed-size, **MCU-aligned (32/64-byte)** chunks for chunked transfer to the hardware, and host-side reconstruction
 
 ## Run
 
@@ -18,7 +19,51 @@ node compress-payload.js --decompress         # decompress half only (decrypt �
 node compress-payload.js --scenario=typical   # realistic field lengths
 node compress-payload.js --scenario=max --panels=mixed
 node compress-payload.js --scenario=max --out=payload.bin   # also writes the encrypted blob
+node compress-payload.js --compress --align=32              # fragment to 32-byte-aligned chunks
+node compress-payload.js --compress --align=64 --frame=256  # 64-byte alignment, 256-byte frames
+node compress-payload.js --compress --passphrase=<text>     # derive the shared key from a passphrase
+node compress-payload.js --decompress --passphrase=<text>   # decode using the same passphrase
+node compress-payload.js --decompress --key=<base64>        # ...or an explicit 32-byte raw key
 ```
+
+`--align` (32 or 64, default **64**) sets the MCU padding boundary every chunk is aligned to;
+`--frame=<bytes>` overrides the frame size (must be a multiple of `--align`, default is one
+alignment unit).
+
+### Provisioned shared key
+
+Encryption uses a **provisioned, deterministic key** — the same key is derived on both the
+compress and decompress sides, mirroring how a source lab and a destination reader are
+provisioned with the same secret out-of-band. The key is **never stored or transmitted**;
+only a non-secret fingerprint is reported so the two sides can be eyeballed as equal.
+
+**Where the key is assigned.** A single `provisionKey()` function in `compress-payload.js`
+is the only place the AES key is produced, and it is called at exactly two points:
+
+- the **compress** half assigns it just before encrypting — `[3] ENCRYPT` in the flow:
+  ```js
+  const { key, source: keySource } = provisionKey();   // before createCipheriv('aes-256-gcm', key, iv)
+  ```
+- the **decompress** half assigns it just before decrypting — `[3'] DECRYPT`:
+  ```js
+  const { key, source: keySource } = provisionKey();   // before createDecipheriv('aes-256-gcm', key, iv)
+  ```
+
+`provisionKey()` resolves the key in this order (first match wins):
+
+1. `--key=<base64>` / `RFID_AES_KEY` — an explicit 32-byte raw key (used verbatim)
+2. `--passphrase=<text>` / `RFID_AES_PASSPHRASE` — derived to 32 bytes via
+   `crypto.scryptSync(passphrase, KEY_KDF_SALT, 32)` with a fixed app salt
+3. a **built-in demo passphrase** (`DEMO_PASSPHRASE`) run through the same scrypt derivation —
+   so the demo round-trips out of the box
+
+Because steps 2–3 use scrypt with a fixed salt, the passphrase → key mapping is deterministic:
+both labs derive the identical key from the same passphrase without exchanging the key itself.
+A raw `--key` (32 bytes, base64) bypasses the KDF. Both halves must resolve to the **same**
+key; a mismatch fails at the AES-GCM auth-tag check with a clear error (no silent garbage).
+
+> The built-in demo passphrase is **not secret** (it is in the source). For real use, drop
+> the fallback and require `--key`/`--passphrase` from a genuine provisioning channel.
 
 Or via npm scripts:
 
@@ -32,6 +77,113 @@ npm run write              # build max-size payload and write payload.bin + payl
 npm run decompress         # standalone file decompressor (reads exports/*.br|.gz|.deflate|.raw)
 ```
 
+## End-to-end flow
+
+Everything except the chunk transfer runs **on the host PC**. The hardware (MCU) only
+receives and stores/forwards the chunks — it does no crypto or decompression.
+
+```
+Host PC — encode side (--compress)
+  LIMS data (48 samples)
+    │ makeTray() → { records, meta }
+    ▼
+  [1] ENCODE      src/encoder.js → encodePayload()   JSON → compact binary (BCD, bitmasks, header)
+    ▼ raw blob
+  [2] COMPRESS    zlib DEFLATE / GZIP / Brotli, smallest wins
+    ▼ compressed blob
+  [3] ENCRYPT     AES-256-GCM → [IV(12) | tag(16) | ciphertext]
+    ▼ encrypted blob  ("chip image")          → exports/compress/<stem>.bin
+  [4] FRAGMENT    src/fragment.js → fragmentPayload(blob, { alignment })
+    ▼ N aligned frames (16-B header + payload, padded to 32/64)
+        → exports/chunks/<stem>/chunk-000.bin … chunk-NNN.bin
+        → exports/chunks/<stem>/stream.bin   (all frames concatenated)
+
+         ── chunked transfer ──>  MCU verifies magic + per-frame CRC, DMAs aligned
+                                  payload, tracks chunkIndex / chunkCount, stores/forwards
+
+Host PC — decode side (--decompress)
+  collected frames (any order, duplicates OK)
+    │ reconstructPayload(frames)   validates CRC, ordering, totalLen
+    ▼ encrypted blob (identical to [3])
+  [3'] DECRYPT    AES-256-GCM with the provisioned shared key (IV/tag from the blob)
+    ▼ compressed blob
+  [2'] DECOMPRESS matching inflate (DEFLATE / GZIP / Brotli)
+    ▼ raw blob
+  [1'] DECODE     src/decoder.js → decodePayload()   binary → { meta, records }
+    ▼ → exports/outputs/decoded-<stem>.json
+```
+
+The `--compress` run also fragments the blob and immediately reconstructs it as a
+self-check (`reconstruction: OK` in the report). The `--decompress` run rebuilds the
+encrypted blob **from the chunk files only** (`exports/chunks/<stem>/chunk-*.bin`), reading
+the compression method from the chunk headers and taking the AES key out-of-band — it
+consults no other artifact, so the round-trip genuinely goes through the chunk-by-chunk path.
+
+## Verifying input == output (chunk-by-chunk)
+
+Both sides use the provisioned shared key (the built-in demo passphrase by default), so the
+round-trip works with no extra flags:
+
+```bash
+# encode → compress → encrypt → fragment to chunks
+node compress-payload.js --compress
+#   AES key (provisioned shared secret — not stored, not transmitted):
+#     source      : built-in demo passphrase
+#     fingerprint : 1a6629e955fb
+
+# reconstruct FROM CHUNKS + provisioned key → decrypt → decompress → decode
+node compress-payload.js --decompress
+#   or, with an explicit shared secret:
+node compress-payload.js --compress   --passphrase="lab-A-to-lab-B"
+node compress-payload.js --decompress --passphrase="lab-A-to-lab-B"
+```
+
+The `--decompress` report prints the check:
+
+```
+Input == Output: PASS (decoded == input, via chunks)
+```
+
+It is computed in code by comparing the reconstructed-and-decoded JSON against the original
+`input-<stem>.json`; a mismatch (or any failed/missing/CRC-bad chunk) sets a non-zero exit
+code. The decode side reads **only** the chunks plus the provisioned key — a key that does
+not match the encrypting side fails at the AES-GCM auth-tag check with a clear error. You can
+also diff the files directly:
+
+```bash
+diff exports/inputs/input-<stem>.json exports/outputs/decoded-<stem>.json && echo "identical"
+```
+
+Because the blob is reassembled solely from the chunk frames, this proves the full path —
+every per-frame CRC, ordering, and completeness check must pass first. A corrupted chunk
+fails with `CRC mismatch on chunk N`; a missing chunk fails with `missing chunk(s) N`.
+
+### Chunk frame format
+
+Each frame is `frameSize` bytes (a multiple of the 32/64 alignment): a 16-byte header
+plus payload, zero-padded to the frame size. The whole frame and the payload start (offset
+16) are both 16-byte aligned, so firmware can DMA straight into an aligned buffer.
+
+| Field | Bytes | Notes |
+|---|---|---|
+| Magic | 2 | `0xF1D0` — lets the MCU reject junk frames |
+| Version | 1 | frame format version (2) |
+| Alignment | 1 | 32 or 64 |
+| Method | 1 | compression code: 0 DEFLATE, 1 GZIP, 2 Brotli |
+| Reserved | 1 | 0 |
+| Chunk index | 2 (LE) | 0-based, restores ordering |
+| Chunk count | 2 (LE) | total frames in the message |
+| Payload length | 2 (LE) | meaningful bytes in this frame (last < capacity) |
+| Total length | 2 (LE) | full blob length, reassembly guard (≤ 65,535 B) |
+| CRC16 | 2 (LE) | CRC16-CCITT over this frame's payload |
+| Payload | frameSize − 16 | meaningful bytes, then zero padding |
+
+Payload capacity per frame = `frameSize − 16` (16 B at align 32, 48 B at align 64).
+The **compression method travels in the header**, so the decode side can reconstruct,
+decrypt and decompress from the chunks alone. `reconstructPayload()` is order-independent,
+tolerates duplicate frames, and throws on a missing chunk, CRC failure, method
+disagreement, or length mismatch.
+
 ### Generated artifacts (`./exports`)
 
 Every run writes a matching input/output pair, keyed by a shared `<scenario>-<panels>` stem:
@@ -39,8 +191,12 @@ Every run writes a matching input/output pair, keyed by a shared `<scenario>-<pa
 ```
 exports/
 ├── inputs/input-<stem>.json      # the meta + records source, BEFORE encode/compress/encrypt
+├── compress/<stem>.bin           # the on-chip blob (compressed + AES-256-GCM)
+├── chunks/<stem>/
+│   ├── chunk-000.bin … chunk-NNN.bin   # MCU-aligned frames
+│   └── stream.bin                       # all frames concatenated (replay to the MCU)
 └── outputs/
-    ├── output-<stem>.json        # raw / compressed / encrypted artifacts (base64) + sizes + AES key
+    ├── output-<stem>.json        # raw / compressed / encrypted artifacts (base64) + sizes + key fingerprint (no key)
     └── decoded-<stem>.json       # data AFTER decrypt → decompress → decode, same shape as the input
 ```
 
@@ -60,6 +216,7 @@ rfid-payload/
     ├── constraints.js          # field limits, enum codes, lookup IDs, dictionary versions
     ├── encoder.js              # binary serialization (BCD, bitmask, header, record)
     ├── decoder.js              # inverse of encoder.js (binary → { meta, records })
+    ├── fragment.js             # blob → MCU-aligned chunks + reconstruction (CRC16)
     └── sample-data.js          # synthetic tray generator (max / typical, uniform / mixed)
 ```
 
